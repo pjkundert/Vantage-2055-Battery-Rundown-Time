@@ -1,0 +1,17 @@
+*.aux
+*.tex
+*.toc
+/flake.lock
+/.virtualenv*
+/python2_libs
+/jython_ignition
+*$py.class
+*.pyc
+*.db*
+*.venv
+*.pyc
+*.egg*
+lightning_watch/build
+exports/
+.nix-py2-bootstrap
+/docs
