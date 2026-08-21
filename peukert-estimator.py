@@ -12,6 +12,19 @@ For any two data points (t1, I1) and (t2, I2):
     I1^k * t1 = I2^k * t2
     k = log(t2 / t1) / log(I1 / I2)
 
+Also estimates the SoC curve knee exponent ``gamma`` used by the
+Battery Rundown UDT's voltage-derived State of Charge model:
+
+    V(tau) = V_empty + (V_loaded - V_empty) * (1 - tau) ^ (1 / gamma)
+
+where ``tau`` is the fraction of capacity discharged.  The two
+published end-voltage tables provide the calibration: at constant
+current, capacity used is proportional to time, so the time to reach
+1.81 VPC divided by the time to reach 1.75 VPC at the same current is
+the tau at which the cell crosses 1.81 VPC -- a directly measured
+point on the V(tau) curve, deep in the knee region where the rundown
+alarms operate.
+
 References:
     PowerSafe ECM Performance Specs  US-ECM-PS-AA  August 2016
 """
@@ -313,6 +326,119 @@ def print_pairwise_spread(rows, label):
 
 
 # ---------------------------------------------------------------------------
+# Curve knee exponent (gamma) for the voltage-derived SoC model
+# ---------------------------------------------------------------------------
+V_EMPTY = 1.75    # end-of-discharge anchor (VPC)
+V_LOADED = 2.10   # plateau-top anchor: the Battery Rundown UDT's
+                  # 'Cell Voltage Loaded' parameter (VPC)
+V_KNEE = 1.81     # the second published end voltage (VPC)
+
+
+def interp_time_at_current(times, amps, current):
+    """Log-log interpolate the discharge time at 'current' from a table.
+
+    Args:
+        times: list of discharge hours.
+        amps: list of currents, same order as 'times'.
+        current: the current (A) to interpolate at.
+
+    Returns:
+        Hours to end voltage at 'current', or None outside the table.
+    """
+    pts = sorted(zip(amps, times))
+    for (i1, t1), (i2, t2) in zip(pts, pts[1:]):
+        if i1 <= current <= i2:
+            if i1 == i2:
+                return t1
+            kk = math.log(t2 / t1) / math.log(i2 / i1)
+            return t1 * (current / i1) ** kk
+    return None
+
+
+def gamma_rows(cells_175, cells_181, min_t=0.5, max_t=12.0):
+    """Fit gamma for each cell at each published 1.75 VPC rate point.
+
+    tau_81 = t_81(I) / t_75(I) is the fraction of (1.75 VPC basis)
+    capacity used when the cell crosses 1.81 VPC; the model gives
+
+        (V_KNEE - V_EMPTY) / (V_LOADED - V_EMPTY) = (1 - tau_81)^(1/gamma)
+        gamma = log(1 - tau_81) / log(u_81)
+
+    The 1.81 table is published at the same times (different currents),
+    so t_81 at each 1.75-table current comes from log-log interpolation.
+
+    Returns:
+        List of dicts: name, Ah, and {time label: gamma}.
+    """
+    u81 = (V_KNEE - V_EMPTY) / (V_LOADED - V_EMPTY)
+    by_name_181 = dict((name, amps) for name, _, amps in cells_181)
+    rows = []
+    for name, ah, amps in cells_175:
+        amps81 = by_name_181[name]
+        gammas = {}
+        for i, t75 in enumerate(TIMES):
+            if not (min_t <= t75 <= max_t):
+                continue
+            t81 = interp_time_at_current(TIMES, amps81, amps[i])
+            if t81 is None:
+                continue
+            tau = t81 / t75
+            if not (0.0 < tau < 1.0):
+                continue
+            gammas[TIME_LABELS[i]] = math.log(1.0 - tau) / math.log(u81)
+        rows.append({"name": name, "Ah": ah, "gammas": gammas})
+    return rows
+
+
+def print_gamma_matrix(rows, window=("3h", "4h", "5h", "8h", "12h")):
+    """Print gamma per cell and rate, with a substation-window mean.
+
+    The high-rate columns under-read gamma because the model's fixed
+    V_LOADED anchor ignores IR sag (the whole curve rides lower at
+    high current); the 'window' mean covers the rates a substation
+    bank actually sees.
+    """
+    print("\nSoC curve knee exponent gamma "
+          "(V_loaded={:.2f}, V_empty={:.2f}, via the 1.81 VPC crossing)"
+          .format(V_LOADED, V_EMPTY))
+    time_keys = ["30m", "1h", "1.5h", "2h", "3h", "4h", "5h", "8h", "12h"]
+    header = "{:>8} {:>5}".format("Cell", "Ah")
+    for tk in time_keys:
+        header += " {:>6}".format(tk)
+    header += " {:>8}".format("win-mean")
+    print("  " + header)
+    print("  " + "-" * len(header))
+    win_means = []
+    for row in rows:
+        line = "  {:>8} {:>5}".format(row["name"], row["Ah"])
+        for tk in time_keys:
+            g = row["gammas"].get(tk)
+            line += " {:6.2f}".format(g) if g is not None else " {:>6}".format("-")
+        win = [row["gammas"][tk] for tk in window if tk in row["gammas"]]
+        if win:
+            wm = sum(win) / len(win)
+            win_means.append(wm)
+            line += " {:8.2f}".format(wm)
+        else:
+            line += " {:>8}".format("-")
+        print(line)
+    if win_means:
+        print("  " + "-" * len(header))
+        print("  {:>8} window ({}) grand mean: {:.2f}".format(
+            "MEAN", "-".join((window[0], window[-1])),
+            sum(win_means) / len(win_means)))
+    print()
+    print("  Implication at the mid-plateau (per-cell, V_loaded anchor {:.2f}):"
+          .format(V_LOADED))
+    print("  {:>7} {:>16} {:>22}".format(
+        "gamma", "V at 50% DoD", "SoC read at 2.00 VPC"))
+    for g in (1.5, 1.8, 2.0, 4.0):
+        v50 = V_EMPTY + (V_LOADED - V_EMPTY) * 0.5 ** (1.0 / g)
+        soc = 100.0 * ((2.00 - V_EMPTY) / (V_LOADED - V_EMPTY)) ** g
+        print("  {:7.1f} {:13.3f} V {:20.0f}%".format(g, v50, soc))
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main():
@@ -368,6 +494,12 @@ def main():
         print("  {:>12} {:7.4f} {:7.4f} {:7.4f}".format(
             desc, r["mean_k"], r["min_k"], r["max_k"]
         ))
+
+    # ----- Curve knee exponent (gamma) -----
+    print("\n" + "=" * 72)
+    print("SoC Curve Knee Exponent (gamma) from the 1.75/1.81 VPC tables")
+    print("=" * 72)
+    print_gamma_matrix(gamma_rows(CELLS_175, CELLS_181))
 
     # ----- Best-fit recommendation -----
     print("\n" + "=" * 72)

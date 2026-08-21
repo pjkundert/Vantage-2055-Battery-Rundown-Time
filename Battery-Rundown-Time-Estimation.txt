@@ -21,9 +21,7 @@
     cells total, site part `PSYW2098'
   • CAT# "ENERSYS EC-07M 290AHR FOR 64986", ref `613781-CW'
   • "EC-07M, SAN Jar / PVC Cover"
-  • One BOM line reads "209Ahr" – read this as a digit transposition of
-    290 Ahr: the EnerSys ECM range has no 209 Ah model, and the EC-7M's
-    nominal rating is 290 Ah
+  • EC-7M's nominal rating is 290 Ah
 
   EnerSys PowerSafe ECM performance data for the EC-7M (`US-ECM-PS-AA
   August 2016'):
@@ -87,110 +85,7 @@
   amperes.
 
 
-3 BATTERY CURRENT Expression Issues
-═══════════════════════════════════
-
-  The current expression in `Calculated Monitored/BATTERY
-  CURRENT/ValueRaw' reads:
-
-  ┌────
-  │ // Combine most significant register and least significant register
-  │ //   (({MSR/ValueEng} << 16) | ({LSR/ValueEng} & 0xFFFF))
-  │ 
-  │ if(
-  │     (({MSR/ValueEng} << 16) | ({LSR/ValueEng} & 0xFFFF)) < 4294967296
-  │   , (({MSR/ValueEng} << 16) | ({LSR/ValueEng} & 0xFFFF))
-  │   , (({MSR/ValueEng} << 16) | ({LSR/ValueEng} & 0xFFFF)) - 4294967296
-  │ )
-  └────
-
-
-3.1 Signed/Unsigned Conversion Threshold Bug
-────────────────────────────────────────────
-
-  The expression comment references
-  `VIGILANT-modbus-data-mapping-v0.6.pdf' and correctly documents the
-  algorithm:
-
-  ┌────
-  │ unsigned_value = (MSR << 16) + LSR
-  │ if (unsigned_value < 2^31)           // 2,147,483,648
-  │     signed_value = unsigned_value
-  │ else
-  │     signed_value = unsigned_value - 2^32
-  └────
-
-  But the actual expression uses `4294967296' (= 2^{32}) as the
-  threshold instead of `2147483648' (= 2^{31}).  Since a combined 32-bit
-  unsigned value can never reach 2^{32}, the condition is *always true*
-  and the signed-conversion branch *never executes*.
-
-  This means negative values (discharging current) would display as
-  large positive numbers — if the input registers were clean 16-bit
-  unsigned values.
-
-
-3.2 RTAC/DNP3 Signed Register Propagation
-─────────────────────────────────────────
-
-  In practice, the situation is more complex.  The RTAC converts each
-  16-bit Modbus register to a DNP3 analog input, and DNP3 carries signed
-  16-bit values.  When a Modbus register has bit 15 set (unsigned value
-  ≥ 32768), the RTAC passes it as a negative signed integer to Ignition.
-
-  The current expression `({MSR/ValueEng} << 16)' performs a left-shift
-  on what may already be a negative number.  In Python/Jython, shifting
-  a negative integer preserves its two's complement behavior — a
-  negative MSR shifted left 16 bits produces a large negative value
-  (e.g., -1 << 16 = -65536).  OR-ing in the LSR's lower 16 bits then
-  adds the positive LSR contribution to this negative base.  The net
-  result /happens/ to reconstruct the original signed 32-bit value /if/
-  only the MSR had its high bit set — but the logic is fragile and
-  relies on undefined interactions between signed DNP3 integers and
-  bitwise operations.
-
-  The comment "crudely handles the current negative values being
-  returned" acknowledges this: instead of correctly reconstructing the
-  unsigned 32-bit value then converting to signed, it relies on the DNP3
-  layer's signed propagation and Jython's bitwise semantics to
-  "accidentally" produce the right answer.
-
-
-3.3 Observed Values Are Wrong Regardless
-────────────────────────────────────────
-
-  Despite the workaround, `BATTERY CURRENT' reports approximately
-  *-40,000 to -50,000 Amps* during float charging (Normal operating
-  mode).  This is nonsensical — float charge current should be on the
-  order of milliamps to a few amps for a VRLA string.  The root cause
-  has not been identified; possibilities include:
-
-  • Incorrect Modbus register mapping (wrong register addresses)
-  • Register byte-order issues (endianness mismatch between RTAC and
-    BMS)
-  • Scaling factor error (the UDT typeId applies a x1000 scale)
-  • Firmware issue on the Eagle Eye BMS side
-  • The MSR/LSR combine logic being fundamentally wrong for the actual
-    Modbus register format at this firmware revision
-
-
-3.4 Expression Style: `|' vs `+'
-────────────────────────────────
-
-  The expression uses bitwise OR `|' where the reference documentation
-  uses addition `+':
-
-  ┌────
-  │ // Reference:  unsigned_value = (MSR << 16) + LSR
-  │ // Actual:     (({MSR} << 16) | ({LSR} & 0xFFFF))
-  └────
-
-  The `& 0xFFFF' mask makes these functionally equivalent for clean
-  16-bit LSR values, but `+' would match the reference document and be
-  more obviously correct.
-
-
-4 Available Data from Eagle Eye BMS
+3 Available Data from Eagle Eye BMS
 ═══════════════════════════════════
 
   Based on examination of the Vigilent Modbus data mapping and the
@@ -200,63 +95,39 @@
   • Does *not* expose the configured battery Ah capacity.
   • Does *not* expose cell State of Health (SoH).
   • Does provide individual cell voltages (57+ cells mapped).
-  • Does provide discharge current — but the mapped value is currently
-    nonsensical (-40,000 to -50,000 A at float).
+  • Does provide discharge current (32-bit MSR/LSR register pair,
+    combined and scaled in `Calculated Monitored/BATTERY CURRENT').
   • Does provide an `OPERATING MODE' indicator (0=Normal,
     1=Discharging).
   • Does provide electrolyte level and temperature alarms per cell.
 
 
-5 Path Forward
+4 Path Forward
 ══════════════
 
-5.1 1. Engage Eagle Eye Technical Support
-─────────────────────────────────────────
+4.1 Engage Eagle Eye Technical Support
+──────────────────────────────────────
 
-  The immediate priority is a support case with Eagle Eye covering:
+  A support case with Eagle Eye remains worthwhile, covering:
 
-  • Confirm the correct Modbus register addresses for battery discharge
-    current (the current mapping may be wrong).
-  • Confirm register data format (endianness, signed vs. unsigned,
-    scaling).
-  • Check if firmware update adds registers for:
+  • Check if a firmware update adds registers for:
     • Battery State of Charge (%)
     • Battery State of Health (%)
     • Configured total Ah capacity
     • Estimated time remaining
-  • Validate that the MSR+LSR 32-bit combine approach is correct for
-    this BMS model and firmware revision.
 
 
-5.2 2. Fix the BATTERY CURRENT Mapping
-──────────────────────────────────────
+4.2 Fix the BATTERY CURRENT Mapping
+───────────────────────────────────
 
-  Once the correct register map is confirmed:
-
-  • Rewrite the `BATTERY CURRENT/ValueRaw' expression to use the
-    documented approach: combine MSR and LSR as unsigned 16-bit values,
-    form a 32-bit unsigned value, then convert to signed 32-bit using
-    the `2^{31}' threshold.
-  • If the RTAC continues to deliver signed 16-bit DNP3 values,
-    normalize them to unsigned before combining:
-    ┌────
-    │ msr = {MSR/ValueEng}
-    │ lsr = {LSR/ValueEng}
-    │ if msr < 0: msr = msr + 65536
-    │ if lsr < 0: lsr = lsr + 65536
-    │ unsigned = (msr << 16) + lsr
-    │ if unsigned < 2147483648:
-    │     signed = unsigned
-    │ else:
-    │     signed = unsigned - 4294967296
-    └────
-  • Validate against expected float charge current (milliamps to low
-    single-digit amps for a VRLA string) and against a known discharge
-    event if possible.
+  Done.  `Calculated Monitored/BATTERY CURRENT/ValueRaw' combines the
+  MSR/LSR registers and converts to signed correctly; float charge
+  current reads plausibly, and the discharge current feeds the Battery
+  Rundown calculations below.
 
 
-5.3 3. Add Required Data Points
-───────────────────────────────
+4.3 Add Required Data Points
+────────────────────────────
 
   If Eagle Eye firmware provides capacity and health data that isn't
   currently mapped through the RTAC:
@@ -275,14 +146,14 @@
     window)
 
 
-5.4 4. Compute Rundown Time
-───────────────────────────
+4.4 Compute Rundown Time
+────────────────────────
 
   Once reliable battery current and capacity data are available, add a
   `BATTERY RUNDOWN TIME' calculated tag under `Calculated Monitored'.
 
 
-5.4.1 Preferred: BMS-Estimated (if Eagle Eye adds support)
+4.4.1 Preferred: BMS-Estimated (if Eagle Eye adds support)
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
   ┌────
@@ -297,7 +168,7 @@
   └────
 
 
-5.4.2 Fallback: Peukert's Law (IEEE 1188)
+4.4.2 Fallback: Peukert's Law (IEEE 1188)
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
   Using the PowerSafe ECM discharge tables (document `US-ECM-PS-AA
@@ -360,7 +231,7 @@
   h and 8 h points is the best single-constant choice for this cell.
 
 
-5.4.3 Crude Fallback: Voltage-Based (not recommended)
+4.4.3 Crude Fallback: Voltage-Based (not recommended)
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
   If cell type is unknown and only cell voltages are available, a rough
@@ -383,8 +254,8 @@
   is 1.75 Vpc per the manufacturer data.
 
 
-5.5 5. Implementation Status (2026-08-21)
-─────────────────────────────────────────
+4.5 Implementation Status (2026-08-21)
+──────────────────────────────────────
 
   Steps 3 and 4 are implemented in the `1885-Create-DevOps' working set
   as the 'Vigilant BMS - Battery Rundown' UDT
@@ -392,7 +263,17 @@
 
   • 'Rundown Hours From Full' – the Peukert endurance above (k=1.50)
   • 'State of Charge Pct' – voltage-derived plateau+knee model (SoC =
-    u^gamma, gamma = 4), anchored at the loaded plateau
+    u^gamma, gamma = 1.8), anchored at the loaded plateau.  Gamma is
+    calibrated from the two published end-voltage tables: at constant
+    current, t(to 1.81 Vpc) / t(to 1.75 Vpc) is the fraction of capacity
+    used when 1.81 Vpc is crossed, giving a measured point on the V(DoD)
+    curve; `peukert-estimator.py' fits gamma per cell and rate.  The
+    whole ECM family lands at 1.5-1.8 (tight across 215-850 Ah cells);
+    1.8 is the fit at the rated 8 h point, where the fixed 2.10 Vpc
+    loaded anchor is accurate.  At higher rates the anchor overstates
+    the plateau, so SoC reads conservatively low.  A real discharge
+    (next IEEE 1188 capacity test) can refine gamma and the loaded
+    anchor jointly.
   • 'Rundown Hours Remaining' – the SoC-scaled countdown, driving the
     Rundown Warning / Urgent / Emergency alarms at-or-below their hour
     thresholds, plus 'Rundown KWh From Full' / 'Remaining'
@@ -403,45 +284,42 @@
     (`probe-bms-rundown-alarms.py') that exercises the alarm chain end
     to end against simulated inputs
 
-  Parameter defaults still assume the EC-5M (215 Ah); per this BOM they
-  must be updated to the installed EC-7M:
+  Parameter defaults are set for the installed EC-7M (applied
+  2026-08-21/22):
 
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   Parameter                  Current  EC-7M value      
-  ──────────────────────────────────────────────────────
-   Cell Ah Capacity             215.0  290.0            
-   Peukert Constant              1.50  1.50 (confirmed) 
-   Current Alarm Medium Amps     54.0  72.5 (C/4)       
-   Current Alarm High Amps      107.5  145.0 (0.5C)     
-   Current Rated Max Amps       215.0  290.0 (1C)       
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   Parameter                  EC-7M value                          
+  ─────────────────────────────────────────────────────────────────
+   Cell Ah Capacity           290.0                                
+   Peukert Constant           1.50 (exact at the 1 h / 8 h rates)  
+   Curve Knee Exponent        1.8 (rated-rate fit; family 1.5-1.8) 
+   Current Alarm Medium Amps  72.5 (C/4)                           
+   Current Alarm High Amps    145.0 (0.5C, the 1 h rate)           
+   Current Rated Max Amps     290.0 (1C)                           
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-6 Summary
+5 Summary
 ═════════
 
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   Issue                                 Status      Action                            
-  ─────────────────────────────────────────────────────────────────────────────────────
-   BATTERY CURRENT reads -40k to -50k A  Broken      Engage Eagle Eye support; verify  
-                                                     register map and data format      
-   Signed conversion threshold (2^32)    Bug         Fix to 2^31 after register map    
-                                                     is confirmed                      
-   DNP3 signed register propagation      Workaround  Normalize to unsigned before      
-                                                     combining                         
-   No BMS-computed rundown time          Missing     Request from Eagle Eye; fallback  
-                                                     to Peukert if unavailable         
-   No Ah capacity / SoH from BMS         Missing     Add UDT parameters for cell type  
-                                                     and string configuration          
-   PDF discharge tables extracted        Done        PowerSafe ECM data available for  
-                                                     Peukert constant calibration      
-   Cell type confirmed: EC-7M, 290 Ah    Done        Update UDT defaults: Cell Ah      
-   (site BOM, 2 strings x 60 cells)                  Capacity 215 -> 290; meter zones  
-                                                     72.5 / 145 / 290 A; k=1.50 stands 
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   Issue                               Status   Action                            
+  ────────────────────────────────────────────────────────────────────────────────
+   BATTERY CURRENT mapping             Fixed    MSR/LSR combine and signed        
+                                                conversion now correct            
+   No BMS-computed rundown time        Missing  Request from Eagle Eye; fallback  
+                                                to Peukert if unavailable         
+   No Ah capacity / SoH from BMS       Missing  Add UDT parameters for cell type  
+                                                and string configuration          
+   PDF discharge tables extracted      Done     PowerSafe ECM data available for  
+                                                Peukert constant calibration      
+   Cell type confirmed: EC-7M, 290 Ah  Done     Update UDT defaults: Cell Ah      
+   (site BOM, 2 strings x 60 cells)             Capacity 215 -> 290; meter zones  
+                                                72.5 / 145 / 290 A; k=1.50 stands 
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-7 References
+6 References
 ════════════
 
   • `VIGILANT-modbus-data-mapping-v0.6.pdf' — Eagle Eye BMS Modbus
