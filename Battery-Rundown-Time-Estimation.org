@@ -16,6 +16,47 @@
 #+ATTR_LATEX: :width 10cm
 [[file:./images/vantage-engineering_logo_3-colour_RGB.png]]
 
+** Installed Battery Plant (ABL1000)
+
+From the site battery BOM (recorded 2026-08-21):
+
+- 2 Vigilent BMS units, each monitoring one string of 60 cells --
+  120 cells total, site part =PSYW2098=
+- CAT# "ENERSYS EC-07M 290AHR FOR 64986", ref =613781-CW=
+- "EC-07M, SAN Jar / PVC Cover"
+- One BOM line reads "209Ahr" -- read this as a digit transposition
+  of 290 Ahr: the EnerSys ECM range has no 209 Ah model, and the
+  EC-7M's nominal rating is 290 Ah
+
+EnerSys PowerSafe ECM performance data for the EC-7M
+(=US-ECM-PS-AA August 2016=):
+
+| Property              | Value                                    |
+|-----------------------+------------------------------------------|
+| Nominal capacity      | 290 Ah at the 8 h rate to 1.75 Vpc, 77 F |
+| Jar / cover           | SAN jar, flame-retardant PVC cover       |
+| Internal resistance   | 0.593 mOhm per cell                      |
+| Short circuit current | 3370 A                                   |
+| Electrolyte           | 1.215 SG sulfuric acid                   |
+| Float life            | 20 yr at 77 F (25 C)                     |
+
+Constant-current discharge rates to 1.75 Vpc at 77 F (25 C):
+
+| Hours | 0.25 | 0.5 |   1 | 1.5 |  2 |  3 |  4 |  5 |  8 | 12 | 24 | 72 |
+|-------+------+-----+-----+-----+----+----+----+----+----+----+----+----|
+| Amps  |  266 | 204 | 144 | 113 | 95 | 72 | 59 | 51 | 36 | 27 | 16 |  7 |
+
+Bank-level figures (per BMS: one string of 60 cells):
+
+- Rated discharge: C/H = 290/8 = 36.25 A (table: 36 A)
+- Bank internal resistance: 60 x 0.593 mOhm = 35.6 mOhm, plus straps
+- 0.5C = 145 A -- essentially the published 1-hour rate (144 A);
+  1C = 290 A
+
+The station total is two independent 60-cell strings (580 Ah), but
+each Vigilent BMS monitors one string carrying its own current, so
+per-instance rundown calculations use Number of Strings = 1.
+
 ** Current State
 
 The Vigilent (Eagle Eye) BMS at this site provides basic battery
@@ -200,11 +241,12 @@ currently mapped through the RTAC:
 
 If Eagle Eye does *not* provide these, add UDT parameters for the
 site-specific battery configuration:
-- Cell type (selects Ah rating from the PowerSafe ECM table)
-- Number of cells per string
-- Number of parallel strings
-- Peukert constant (default 1.25 for PowerSafe ECM at 1–8 hour
-  rates)
+- Cell type (selects Ah rating from the PowerSafe ECM table; the
+  installed cell is the EC-7M, 290 Ah)
+- Number of cells per string (60 at ABL1000)
+- Number of parallel strings (1 per BMS instance)
+- Peukert constant (1.50 -- exact for the EC-7M over the 1-8 hour
+  window)
 
 *** 4. Compute Rundown Time
 
@@ -234,13 +276,14 @@ Using the PowerSafe ECM discharge tables (document
 // Peukert's Law: t = H * (C / (I * H))^k
 // H = Rated discharge hours (8 for PowerSafe ECM)
 // C = Total Ah capacity at H-hour rate (N_strings * Cell_Ah)
+//     (290 Ah for the installed EC-7M)
 // I = Discharge current (A)
-// k = Peukert constant (1.25 for ECM at 1-8h rates)
+// k = Peukert constant (1.50, exact for EC-7M at the 1-8 h rates)
 
 H = 8.0
 C = {N_Strings} * {Cell_Ah}
 I = abs({[.]../BATTERY CURRENT/ValueEng})
-k = 1.25
+k = 1.5
 
 if I > 0 and C > 0:
     Rundown_Hours = H * pow(C / (I * H), k)
@@ -248,18 +291,41 @@ else:
     Rundown_Hours = 9999
 #+end_example
 
-The Peukert constant =k= was derived from the manufacturer's
-discharge tables.  For the EC-5M (215 Ah at 8h rate), comparing
-the 1-hour and 8-hour discharge rates:
+The Peukert constant =k= is derived from the manufacturer's
+discharge tables for the installed cell.  For the EC-7M (290 Ah at
+the 8 h rate), the 1-hour and 8-hour rates give:
 
 #+begin_example
-k = (log(1) - log(8)) / (log(27) - log(100))
-  = (0 - 2.079) / (3.296 - 4.605)
-  = 1.588
+k = log(t2 / t1) / log(I1 / I2)      // two-point Peukert
+  = log(8 / 1) / log(144 / 36)
+  = log(8) / log(4)
+  = 1.500 (exactly)
 #+end_example
 
-However, at the 3–8 hour window more typical of substation backup,
-=k= ≈ 1.25 yields good agreement with published discharge data.
+Fit of t = 8 * (288 / (8 * I))^1.5 against the full EC-7M table
+(C8 = 8 h x 36 A = 288 Ah, the self-consistent 8 h capacity):
+
+| Rate point | Table amps | Peukert | Error |
+|------------+------------+---------+-------|
+| 30 min     |        204 | 0.59 h  |  +19% |
+| 1 h        |        144 | 1.00 h  | exact |
+| 2 h        |         95 | 1.87 h  |   -7% |
+| 3 h        |         72 | 2.83 h  |   -6% |
+| 5 h        |         51 | 4.74 h  |   -5% |
+| 8 h        |         36 | 8.00 h  | exact |
+| 12 h       |         27 | 12.3 h  |   +3% |
+| 24 h       |         16 | 27.0 h  |  +13% |
+
+Across the 1-8 hour window typical of substation backup the error
+is zero to -7%, and the sign is conservative: the estimate
+under-predicts the time actually available.  Above the 1-hour rate
+(which for the EC-7M is almost exactly 0.5C = 145 A) Peukert
+over-predicts, growing rapidly worse -- this is precisely the =Max
+Safe C Rate= threshold at which the implementation raises its Over
+Rate Warning rather than trusting the estimate.  Windowed two-point
+fits range k = 1.35-1.50 (2 h..8 h gives 1.43; 3 h..8 h gives
+1.41), so k = 1.50 anchored at the 1 h and 8 h points is the best
+single-constant choice for this cell.
 
 **** Crude Fallback: Voltage-Based (not recommended)
 
@@ -267,35 +333,68 @@ If cell type is unknown and only cell voltages are available, a
 rough State of Charge can be estimated from open-circuit voltage:
 
 | Cell Voltage (V) | Approximate SoC (%) |
-|-------------------+----------------------|
-|            2.12+  | 100 (float)          |
-|             2.10  | 85                   |
-|             2.07  | 70                   |
-|             2.03  | 50                   |
-|             1.97  | 30                   |
-|             1.89  | 10                   |
-|           ≤ 1.75  |  0 (end voltage)     |
+|------------------+---------------------|
+|            2.12+ |         100 (float) |
+|             2.10 |                  85 |
+|             2.07 |                  70 |
+|             2.03 |                  50 |
+|             1.97 |                  30 |
+|             1.89 |                  10 |
+|           ≤ 1.75 |     0 (end voltage) |
 
 This is /not/ reliable during active charging or discharging, and
 should only be used as a last resort.  The PowerSafe ECM end
 voltage is 1.75 Vpc per the manufacturer data.
 
+*** 5. Implementation Status (2026-08-21)
+
+Steps 3 and 4 are implemented in the =1885-Create-DevOps= working
+set as the 'Vigilant BMS - Battery Rundown' UDT
+(=WIP.UDTs/Vigilent_BMS-Battery_Rundown.json=):
+
+- 'Rundown Hours From Full' -- the Peukert endurance above (k=1.50)
+- 'State of Charge Pct' -- voltage-derived plateau+knee model
+  (SoC = u^gamma, gamma = 4), anchored at the loaded plateau
+- 'Rundown Hours Remaining' -- the SoC-scaled countdown, driving
+  the Rundown Warning / Urgent / Emergency alarms at-or-below their
+  hour thresholds, plus 'Rundown KWh From Full' / 'Remaining'
+- A Perspective SVG visualization (battery-as-plot-frame with the
+  discharge curve, level line, time/energy axis, and a
+  green/yellow/red current meter), with an HTML test harness
+  (=WIP.Views/Battery_Rundown-test.html=) and a Script Console
+  probe (=probe-bms-rundown-alarms.py=) that exercises the alarm
+  chain end to end against simulated inputs
+
+Parameter defaults still assume the EC-5M (215 Ah); per this BOM
+they must be updated to the installed EC-7M:
+
+| Parameter                 | Current | EC-7M value      |
+|---------------------------+---------+------------------|
+| Cell Ah Capacity          |   215.0 | 290.0            |
+| Peukert Constant          |    1.50 | 1.50 (confirmed) |
+| Current Alarm Medium Amps |    54.0 | 72.5 (C/4)       |
+| Current Alarm High Amps   |   107.5 | 145.0 (0.5C)     |
+| Current Rated Max Amps    |   215.0 | 290.0 (1C)       |
+
 ** Summary
 
-| Issue                                 | Status  | Action                            |
-|---------------------------------------+---------+-----------------------------------|
-| BATTERY CURRENT reads -40k to -50k A  | Broken  | Engage Eagle Eye support; verify  |
-|                                       |         | register map and data format      |
-| Signed conversion threshold (2^32)    | Bug     | Fix to 2^31 after register map    |
-|                                       |         | is confirmed                      |
-| DNP3 signed register propagation      | Workaround | Normalize to unsigned before   |
-|                                       |         | combining                         |
-| No BMS-computed rundown time          | Missing | Request from Eagle Eye; fallback  |
-|                                       |         | to Peukert if unavailable         |
-| No Ah capacity / SoH from BMS         | Missing | Add UDT parameters for cell type  |
-|                                       |         | and string configuration          |
-| PDF discharge tables extracted        | Done    | PowerSafe ECM data available for  |
-|                                       |         | Peukert constant calibration      |
+| Issue                                | Status     | Action                            |
+|--------------------------------------+------------+-----------------------------------|
+| BATTERY CURRENT reads -40k to -50k A | Broken     | Engage Eagle Eye support; verify  |
+|                                      |            | register map and data format      |
+| Signed conversion threshold (2^32)   | Bug        | Fix to 2^31 after register map    |
+|                                      |            | is confirmed                      |
+| DNP3 signed register propagation     | Workaround | Normalize to unsigned before      |
+|                                      |            | combining                         |
+| No BMS-computed rundown time         | Missing    | Request from Eagle Eye; fallback  |
+|                                      |            | to Peukert if unavailable         |
+| No Ah capacity / SoH from BMS        | Missing    | Add UDT parameters for cell type  |
+|                                      |            | and string configuration          |
+| PDF discharge tables extracted       | Done       | PowerSafe ECM data available for  |
+|                                      |            | Peukert constant calibration      |
+| Cell type confirmed: EC-7M, 290 Ah   | Done       | Update UDT defaults: Cell Ah      |
+| (site BOM, 2 strings x 60 cells)     |            | Capacity 215 -> 290; meter zones  |
+|                                      |            | 72.5 / 145 / 290 A; k=1.50 stands |
 
 ** References
 
@@ -304,6 +403,11 @@ voltage is 1.75 Vpc per the manufacturer data.
   to be located and reviewed)
 - =Batteries - powersafe_ecm_performance_specs_us-ecm-ps-aa-08162.pdf=
   — PowerSafe ECM discharge tables and specifications
+- =Batteries - en-rs-amer-ps-ecm.pdf= — PowerSafe ECM product
+  brochure
+- Site battery BOM — 120 x =PSYW2098=, CAT# "ENERSYS EC-07M 290AHR
+  FOR 64986", ref =613781-CW= (2 strings x 60 cells under 2
+  Vigilent BMSs at ABL1000)
 - IEEE 1188-2005 (R2014) — Recommended Practice for VRLA Battery
   Maintenance, Testing, and Replacement
 - IEEE 1491-2012 — Guide for Selection and Use of Battery
